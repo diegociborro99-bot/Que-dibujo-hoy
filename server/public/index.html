@@ -415,7 +415,7 @@ function choosePhoto(ranked,seen,current){
 async function unsplash(q){
   if(!auth?.unsplash)return [];
   const j=await call('/photos?q='+encodeURIComponent(q),null,5000);
-  if(j.revoked)unMsg('Unsplash ya no acepta tu clave y se ha quitado de tu cuenta. Pega una nueva.',true);
+  if(j.revoked){$('unBox').open=true;unMsg('Unsplash ya no acepta tu clave y se ha quitado de tu cuenta. Pega una nueva.',true)}
   if(!j.unsplash&&auth)setAuth({...auth,unsplash:false}); // revocada, o la quitaron desde otro dispositivo
   return j.photos||[];
 }
@@ -434,16 +434,19 @@ async function commons(q){
     return {id:'wm'+p.pageid,src:i.thumburl||i.url,thumb:i.thumburl,title:p.title.replace(/^File:|\.\w+$/g,''),text:strip(m.ImageDescription?.value)+' '+String(m.Categories?.value||'').replace(/\|/g,' '),w:i.width,h:i.height,by:(m.Artist?.value||'').replace(/<[^>]+>/g,''),lic:m.LicenseShortName?.value||'',link:i.descriptionurl,from:'Wikimedia Commons'}});
 }
 
-// Búsquedas por tema, que reutiliza «Otra foto». Se guarda la promesa para no repetir búsquedas en paralelo;
-// si alguna fuente falló no se guarda, para reintentar. Al cambiar la sesión o la clave se empieza un mapa
-// nuevo (resetRefs) y las búsquedas en curso ya no escriben en él.
+// Búsquedas por tema, que reutiliza «Otra foto». Se guarda la promesa para no repetir búsquedas en paralelo.
+// Si alguna fuente falló, el resultado (incompleto) solo vale RETRY_MS y luego se vuelve a buscar; si no hay
+// nada, no se guarda. Al cambiar la sesión o la clave se empieza un mapa nuevo (resetRefs) y las búsquedas
+// en curso ya no escriben en él.
+const RETRY_MS=3*60*1000;
 let refs=new Map(),shown=null;
 const resetRefs=()=>{refs=new Map()};
 const broken=new Set(); // fotos que no han cargado; «Otra foto» les da otra oportunidad
 function searchRefs(q){
-  if(refs.has(q))return refs.get(q);
-  const cache=refs;
-  const p=(async()=>{
+  const hit=refs.get(q);
+  if(hit&&hit.until>Date.now())return hit.p;
+  const cache=refs,entry={until:Infinity};
+  entry.p=(async()=>{
     let list=[],failed=false;
     try{list=await unsplash(q)}catch(e){failed=true}
     if(list.length<6){
@@ -451,11 +454,12 @@ function searchRefs(q){
       more.forEach(r=>{if(r.status==='fulfilled')list=list.concat(r.value);else failed=true});
     }
     const ranked=rankPhotos(list,q);
-    if(failed||!ranked.length)cache.delete(q);
+    if(!ranked.length){if(cache.get(q)===entry)cache.delete(q)}
+    else if(failed)entry.until=Date.now()+RETRY_MS;
     return ranked;
   })();
-  cache.set(q,p);
-  return p;
+  cache.set(q,entry);
+  return entry.p;
 }
 async function findPhoto(){
   const my=++req,cur=st.cur;

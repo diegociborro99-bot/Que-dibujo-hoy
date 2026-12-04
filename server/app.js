@@ -205,9 +205,9 @@ function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
       let j;
       try { j = await unsplash(key, searchPath(q, 30)); } catch (e) {
         if (!e.invalidKey) throw e;
-        // Unsplash ya no acepta la clave guardada: se quita (si nadie la ha cambiado entretanto) y se avisa.
-        await pool.query('UPDATE users SET unsplash_key=NULL WHERE id=$1 AND unsplash_key=$2', [req.uid, key]);
-        return res.json({ unsplash: false, revoked: true, photos: [] });
+        // Unsplash ya no acepta la clave guardada: se quita y se avisa. Si entretanto se guardó otra, esa sigue.
+        const u = await pool.query('UPDATE users SET unsplash_key=NULL WHERE id=$1 AND unsplash_key=$2', [req.uid, key]);
+        return res.json(u.rowCount ? { unsplash: false, revoked: true, photos: [] } : { unsplash: true, photos: [] });
       }
       for (const p of j.results || []) {
         if (DOWNLOAD_RE.test(p.links?.download_location || '')) downloads.set(p.id, p.links.download_location);

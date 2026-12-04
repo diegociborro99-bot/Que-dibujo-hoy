@@ -103,6 +103,7 @@ test('API de extremo a extremo', { skip }, async (t) => {
 function fakeUnsplash() {
   const calls = [];
   const valid = new Set(['buena-clave-unsplash']);
+  const hooks = { beforeSearch: null }; // permite simular cambios mientras Unsplash responde
   const photo = (n) => ({
     id: 'ph' + n + 'abcdef', width: 4000, height: 3000, alt_description: 'white ceramic cup', description: null,
     urls: {
@@ -117,12 +118,13 @@ function fakeUnsplash() {
     const auth = (opts.headers || {}).Authorization || '';
     calls.push({ url: String(u), auth });
     const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    if (hooks.beforeSearch && String(u).includes('/search/')) await hooks.beforeSearch(new URL(u).searchParams.get('query'));
     if (auth === 'Client-ID limite-de-unsplash') return res(403, 'Rate Limit Exceeded');
     if (!valid.has(auth.replace('Client-ID ', ''))) return res(401, { errors: ['OAuth error: The access token is invalid'] });
     if (String(u).includes('/download')) return res(200, { url: 'https://images.unsplash.com/x' });
     return res(200, { total: 2, results: [photo(1), photo(2)] });
   };
-  return { calls, fetchFn, valid };
+  return { calls, fetchFn, valid, hooks };
 }
 
 test('schema.sql añade la columna de Unsplash a una base ya existente', { skip }, async () => {
@@ -139,7 +141,7 @@ test('schema.sql añade la columna de Unsplash a una base ya existente', { skip 
 
 test('Unsplash: clave guardada en la cuenta y búsqueda a través del servidor', { skip }, async (t) => {
   const un = fakeUnsplash();
-  const { call } = await startApp(t, { fetchFn: un.fetchFn });
+  const { call, pool } = await startApp(t, { fetchFn: un.fetchFn });
   const creds = { username: 'diego', password: 'contraseña-larga' };
   const A = (await call('/auth/register', creds)).body.token;
   const B = (await call('/auth/login', creds)).body.token;
@@ -222,6 +224,19 @@ test('Unsplash: clave guardada en la cuenta y búsqueda a través del servidor',
   // Otro usuario no usa la clave de diego
   const o = (await call('/auth/register', { username: 'otra', password: 'otra-contraseña' })).body.token;
   assert.deepStrictEqual((await call('/photos?q=tea', null, o)).body, { unsplash: false, photos: [] });
+
+  // Si mientras se busca con la clave vieja otro dispositivo guarda una nueva, la nueva no se da por revocada
+  un.hooks.beforeSearch = async (q) => {
+    if (q !== 'race case') return;
+    await pool.query(`UPDATE users SET unsplash_key='nueva-clave-unsplash' WHERE username='diego'`);
+    un.valid.delete('buena-clave-unsplash'); un.valid.add('nueva-clave-unsplash');
+  };
+  r = await call('/photos?q=' + encodeURIComponent('race case'), null, A);
+  assert.deepStrictEqual(r.body, { unsplash: true, photos: [] });
+  assert.strictEqual((await call('/me', null, B)).body.unsplash, true);
+  un.hooks.beforeSearch = null;
+  un.valid.add('buena-clave-unsplash');
+  assert.deepStrictEqual((await call('/me/unsplash', { key: 'buena-clave-unsplash' }, A)).body, { unsplash: true });
 
   // Si Unsplash deja de aceptar la clave guardada, se quita de la cuenta y se avisa
   un.valid.delete('buena-clave-unsplash');
