@@ -6,6 +6,37 @@ const { cleanPayload, merge } = require('./sync');
 
 const USER_RE = /^[a-z0-9_.-]{3,30}$/;
 
+// ---- Unsplash ----
+const UNSPLASH = 'https://api.unsplash.com';
+const UTM = 'utm_source=que_dibujo_hoy&utm_medium=referral';
+const UNSPLASH_KEY_RE = /^[A-Za-z0-9_-]{10,100}$/;
+const UNSPLASH_ID_RE = /^[A-Za-z0-9_-]{6,30}$/;
+const CACHE_MS = 6 * 3600 * 1000;
+const CACHE_MAX = 300;
+const BAD_KEY = 'Unsplash no acepta esa clave. Copia la «Access Key» de tu app (no la «Secret key»).';
+
+const addQuery = (u, q) => (u ? u + (u.includes('?') ? '&' : '?') + q : '');
+
+// Convierte una foto de la API de Unsplash al formato que usa la web.
+function unsplashPhoto(p) {
+  return {
+    id: 'un' + p.id,
+    src: addQuery(p.urls?.raw, 'w=1600&fit=max&q=80&auto=format') || p.urls?.regular || '',
+    thumb: p.urls?.small || p.urls?.thumb || '',
+    title: p.alt_description || p.description || '',
+    by: p.user?.name || '',
+    byLink: addQuery(p.user?.links?.html, UTM),
+    lic: 'Licencia Unsplash',
+    link: addQuery(p.links?.html, UTM),
+    from: 'Unsplash',
+    w: p.width, h: p.height,
+  };
+}
+
+class UnsplashError extends Error {
+  constructor(status, message, invalidKey = false) { super(message); this.status = status; this.invalidKey = invalidKey; }
+}
+
 // Limitador sencillo en memoria para registro y login: máx. 20 intentos / 10 min por IP.
 function limiter(max = 20, windowMs = 10 * 60 * 1000) {
   const hits = new Map();
@@ -19,7 +50,7 @@ function limiter(max = 20, windowMs = 10 * 60 * 1000) {
   };
 }
 
-function createApp({ pool, secret, allowedOrigin }) {
+function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
   if (!secret || secret.length < 16) throw new Error('JWT_SECRET demasiado corto');
   const app = express();
   app.set('trust proxy', 1);
@@ -117,6 +148,90 @@ function createApp({ pool, secret, allowedOrigin }) {
     } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
     finally { c.release(); }
   }
+
+  // ---- Unsplash: la clave vive en la cuenta y las búsquedas pasan por aquí ----
+  async function unsplash(key, path) {
+    let r;
+    try {
+      r = await fetchFn(UNSPLASH + path, {
+        headers: { Authorization: 'Client-ID ' + key, 'Accept-Version': 'v1' },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch { throw new UnsplashError(502, 'No se pudo contactar con Unsplash. Inténtalo más tarde.'); }
+    if (r.status === 401) throw new UnsplashError(400, BAD_KEY, true);
+    if (r.status === 403 || r.status === 429) throw new UnsplashError(503, 'Unsplash ha llegado a su límite de búsquedas por hora. Prueba dentro de un rato.');
+    if (!r.ok) throw new UnsplashError(502, 'Unsplash no responde bien ahora mismo. Inténtalo más tarde.');
+    return r.json();
+  }
+  const searchPath = (q, n) => '/search/photos?per_page=' + n + '&content_filter=high&query=' + encodeURIComponent(q);
+  const userKey = async (uid) =>
+    (await pool.query('SELECT unsplash_key FROM users WHERE id=$1', [uid])).rows[0]?.unsplash_key || null;
+  const sendError = (res, next, e) => (e instanceof UnsplashError ? res.status(e.status).json({ error: e.message }) : next(e));
+
+  app.get('/me', requireAuth, async (req, res, next) => {
+    try {
+      const r = await pool.query('SELECT username, unsplash_key IS NOT NULL AS unsplash FROM users WHERE id=$1', [req.uid]);
+      if (!r.rows.length) return res.status(401).json({ error: 'Sesión caducada.' });
+      res.json({ username: r.rows[0].username, unsplash: r.rows[0].unsplash });
+    } catch (e) { next(e); }
+  });
+
+  const keyLimit = limiter();
+  app.post('/me/unsplash', requireAuth, keyLimit, async (req, res, next) => {
+    try {
+      const key = String(req.body?.key || '').trim().replace(/^Client-ID\s+/i, '');
+      if (key && !UNSPLASH_KEY_RE.test(key)) return res.status(400).json({ error: BAD_KEY });
+      if (key) await unsplash(key, searchPath('cup', 1)); // comprueba que Unsplash la acepta
+      await pool.query('UPDATE users SET unsplash_key=$2 WHERE id=$1', [req.uid, key || null]);
+      res.json({ unsplash: !!key });
+    } catch (e) { sendError(res, next, e); }
+  });
+
+  // Los resultados no dependen de la clave: se guardan en caché por consulta para ahorrar cupo.
+  const photoCache = new Map();
+  // id de foto → download_location que dio Unsplash (con su ixid), para avisar del uso.
+  const downloads = new Map();
+  const DOWNLOAD_RE = /^https:\/\/api\.unsplash\.com\/photos\//;
+  const photoLimit = limiter(300);
+  app.get('/photos', requireAuth, photoLimit, async (req, res, next) => {
+    try {
+      const q = String(req.query.q || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+      if (!q) return res.status(400).json({ error: 'Falta la búsqueda.' });
+      const key = await userKey(req.uid);
+      if (!key) return res.json({ unsplash: false, photos: [] });
+      const k = q.toLowerCase();
+      const hit = photoCache.get(k);
+      if (hit && Date.now() - hit.t < CACHE_MS) return res.json({ unsplash: true, photos: hit.photos });
+      let j;
+      try { j = await unsplash(key, searchPath(q, 30)); } catch (e) {
+        if (!e.invalidKey) throw e;
+        // Unsplash ya no acepta la clave guardada: se quita y se avisa. Si entretanto se guardó otra, esa sigue.
+        const u = await pool.query('UPDATE users SET unsplash_key=NULL WHERE id=$1 AND unsplash_key=$2', [req.uid, key]);
+        return res.json(u.rowCount ? { unsplash: false, revoked: true, photos: [] } : { unsplash: true, photos: [] });
+      }
+      for (const p of j.results || []) {
+        if (DOWNLOAD_RE.test(p.links?.download_location || '')) downloads.set(p.id, p.links.download_location);
+      }
+      while (downloads.size > 5000) downloads.delete(downloads.keys().next().value);
+      const photos = (j.results || []).map(unsplashPhoto).filter((f) => /^https:\/\//.test(f.src));
+      photoCache.delete(k);
+      photoCache.set(k, { t: Date.now(), photos });
+      if (photoCache.size > CACHE_MAX) photoCache.delete(photoCache.keys().next().value);
+      res.json({ unsplash: true, photos });
+    } catch (e) { sendError(res, next, e); }
+  });
+
+  // Unsplash pide avisar cuando se usa una de sus fotos (aquí: cuando se marca como dibujada).
+  app.post('/photos/used', requireAuth, photoLimit, async (req, res, next) => {
+    try {
+      const id = String(req.body?.id || '').replace(/^un/, '');
+      if (!UNSPLASH_ID_RE.test(id)) return res.status(400).json({ error: 'Foto no válida.' });
+      const key = await userKey(req.uid);
+      const known = downloads.get(id);
+      if (key) await unsplash(key, known ? known.slice(UNSPLASH.length) : '/photos/' + id + '/download');
+      res.sendStatus(204);
+    } catch (e) { sendError(res, next, e); }
+  });
 
   app.get('/sync', requireAuth, async (req, res, next) => {
     try { res.json(await syncTx(req.uid, null)); } catch (e) { next(e); }

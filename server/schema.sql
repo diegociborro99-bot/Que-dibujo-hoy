@@ -17,3 +17,5 @@ CREATE TABLE IF NOT EXISTS drawings (
   data    JSONB NOT NULL,
   PRIMARY KEY (user_id, id)
 );
+-- Clave «Access Key» de Unsplash del usuario (opcional). Nunca se devuelve al navegador.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS unsplash_key TEXT;
