@@ -99,9 +99,10 @@ test('API de extremo a extremo', { skip }, async (t) => {
   assert.strictEqual(bad.headers.get('access-control-allow-origin'), null);
 });
 
-// Unsplash simulado: 'Client-ID buena' funciona, 'Client-ID limite' da 403 por límite, el resto 401.
+// Unsplash simulado: las claves de `valid` funcionan, 'limite-de-unsplash' da 403 por límite, el resto 401.
 function fakeUnsplash() {
   const calls = [];
+  const valid = new Set(['buena-clave-unsplash']);
   const photo = (n) => ({
     id: 'ph' + n + 'abcdef', width: 4000, height: 3000, alt_description: 'white ceramic cup', description: null,
     urls: {
@@ -109,7 +110,7 @@ function fakeUnsplash() {
       regular: 'https://images.unsplash.com/photo-' + n + '?w=1080',
       small: 'https://images.unsplash.com/photo-' + n + '?w=400',
     },
-    links: { html: 'https://unsplash.com/photos/ph' + n, download_location: 'https://api.unsplash.com/photos/ph' + n + '/download' },
+    links: { html: 'https://unsplash.com/photos/ph' + n, download_location: 'https://api.unsplash.com/photos/ph' + n + 'abcdef/download?ixid=abc' },
     user: { name: 'Ana Pérez', links: { html: 'https://unsplash.com/@ana' } },
   });
   const fetchFn = async (u, opts = {}) => {
@@ -117,11 +118,11 @@ function fakeUnsplash() {
     calls.push({ url: String(u), auth });
     const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
     if (auth === 'Client-ID limite-de-unsplash') return res(403, 'Rate Limit Exceeded');
-    if (auth !== 'Client-ID buena-clave-unsplash') return res(401, { errors: ['OAuth error: The access token is invalid'] });
+    if (!valid.has(auth.replace('Client-ID ', ''))) return res(401, { errors: ['OAuth error: The access token is invalid'] });
     if (String(u).includes('/download')) return res(200, { url: 'https://images.unsplash.com/x' });
     return res(200, { total: 2, results: [photo(1), photo(2)] });
   };
-  return { calls, fetchFn };
+  return { calls, fetchFn, valid };
 }
 
 test('schema.sql añade la columna de Unsplash a una base ya existente', { skip }, async () => {
@@ -210,12 +211,26 @@ test('Unsplash: clave guardada en la cuenta y búsqueda a través del servidor',
   // Aviso de uso a Unsplash cuando se dibuja una de sus fotos
   r = await call('/photos/used', { id: 'unph1abcdef' }, A);
   assert.strictEqual(r.status, 204);
-  assert.strictEqual(un.calls[un.calls.length - 1].url, 'https://api.unsplash.com/photos/ph1abcdef/download');
+  assert.strictEqual(un.calls[un.calls.length - 1].url, 'https://api.unsplash.com/photos/ph1abcdef/download?ixid=abc',
+    'usa el download_location que dio Unsplash (con ixid)');
+  r = await call('/photos/used', { id: 'unzzzzzzzz' }, A);
+  assert.strictEqual(r.status, 204);
+  assert.strictEqual(un.calls[un.calls.length - 1].url, 'https://api.unsplash.com/photos/zzzzzzzz/download',
+    'si no lo conoce, construye la dirección desde el id');
   assert.strictEqual((await call('/photos/used', { id: 'https://evil.example/x' }, A)).status, 400);
 
   // Otro usuario no usa la clave de diego
   const o = (await call('/auth/register', { username: 'otra', password: 'otra-contraseña' })).body.token;
   assert.deepStrictEqual((await call('/photos?q=tea', null, o)).body, { unsplash: false, photos: [] });
+
+  // Si Unsplash deja de aceptar la clave guardada, se quita de la cuenta y se avisa
+  un.valid.delete('buena-clave-unsplash');
+  r = await call('/photos?q=teapot', null, A);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.body, { unsplash: false, revoked: true, photos: [] });
+  assert.strictEqual((await call('/me', null, B)).body.unsplash, false, 'todos los dispositivos se enteran');
+  un.valid.add('buena-clave-unsplash');
+  assert.deepStrictEqual((await call('/me/unsplash', { key: 'buena-clave-unsplash' }, A)).body, { unsplash: true });
 
   // Quitar la clave
   r = await call('/me/unsplash', { key: '' }, A);

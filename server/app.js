@@ -34,7 +34,7 @@ function unsplashPhoto(p) {
 }
 
 class UnsplashError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, invalidKey = false) { super(message); this.status = status; this.invalidKey = invalidKey; }
 }
 
 // Limitador sencillo en memoria para registro y login: máx. 20 intentos / 10 min por IP.
@@ -158,7 +158,7 @@ function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
         signal: AbortSignal.timeout(8000),
       });
     } catch { throw new UnsplashError(502, 'No se pudo contactar con Unsplash. Inténtalo más tarde.'); }
-    if (r.status === 401) throw new UnsplashError(400, BAD_KEY);
+    if (r.status === 401) throw new UnsplashError(400, BAD_KEY, true);
     if (r.status === 403 || r.status === 429) throw new UnsplashError(503, 'Unsplash ha llegado a su límite de búsquedas por hora. Prueba dentro de un rato.');
     if (!r.ok) throw new UnsplashError(502, 'Unsplash no responde bien ahora mismo. Inténtalo más tarde.');
     return r.json();
@@ -189,6 +189,9 @@ function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
 
   // Los resultados no dependen de la clave: se guardan en caché por consulta para ahorrar cupo.
   const photoCache = new Map();
+  // id de foto → download_location que dio Unsplash (con su ixid), para avisar del uso.
+  const downloads = new Map();
+  const DOWNLOAD_RE = /^https:\/\/api\.unsplash\.com\/photos\//;
   const photoLimit = limiter(300);
   app.get('/photos', requireAuth, photoLimit, async (req, res, next) => {
     try {
@@ -199,7 +202,17 @@ function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
       const k = q.toLowerCase();
       const hit = photoCache.get(k);
       if (hit && Date.now() - hit.t < CACHE_MS) return res.json({ unsplash: true, photos: hit.photos });
-      const j = await unsplash(key, searchPath(q, 30));
+      let j;
+      try { j = await unsplash(key, searchPath(q, 30)); } catch (e) {
+        if (!e.invalidKey) throw e;
+        // Unsplash ya no acepta la clave guardada: se quita (si nadie la ha cambiado entretanto) y se avisa.
+        await pool.query('UPDATE users SET unsplash_key=NULL WHERE id=$1 AND unsplash_key=$2', [req.uid, key]);
+        return res.json({ unsplash: false, revoked: true, photos: [] });
+      }
+      for (const p of j.results || []) {
+        if (DOWNLOAD_RE.test(p.links?.download_location || '')) downloads.set(p.id, p.links.download_location);
+      }
+      while (downloads.size > 5000) downloads.delete(downloads.keys().next().value);
       const photos = (j.results || []).map(unsplashPhoto).filter((f) => /^https:\/\//.test(f.src));
       photoCache.delete(k);
       photoCache.set(k, { t: Date.now(), photos });
@@ -214,7 +227,8 @@ function createApp({ pool, secret, allowedOrigin, fetchFn = fetch }) {
       const id = String(req.body?.id || '').replace(/^un/, '');
       if (!UNSPLASH_ID_RE.test(id)) return res.status(400).json({ error: 'Foto no válida.' });
       const key = await userKey(req.uid);
-      if (key) await unsplash(key, '/photos/' + id + '/download');
+      const known = downloads.get(id);
+      if (key) await unsplash(key, known ? known.slice(UNSPLASH.length) : '/photos/' + id + '/download');
       res.sendStatus(204);
     } catch (e) { sendError(res, next, e); }
   });

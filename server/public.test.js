@@ -33,6 +33,8 @@ test('relevance: cuántas palabras del tema aparecen', () => {
   assert.strictEqual(relevance('Catedral, category list', ['cat']), 0, 'palabra entera, no prefijo');
   assert.strictEqual(relevance('Autumn leaves', words('autumn leaf')), 1, 'plural irregular');
   assert.strictEqual(relevance('Portrait of two women', words('woman portrait')), 1, 'plural irregular');
+  assert.strictEqual(relevance('Two glasses', words('glass')), 1, 'plural de palabras en -ss');
+  assert.strictEqual(relevance('Cactuses in the sun', words('cactus')), 1, 'plural de palabras en -us');
 });
 
 test('usable: descarta lo que no sirve como referencia', () => {
@@ -46,6 +48,10 @@ test('usable: descarta lo que no sirve como referencia', () => {
   assert.strictEqual(usable(ov('Teapot', { w: 300, h: 200 }), q), false, 'demasiado pequeña');
   assert.strictEqual(usable(ov('Teapot', { w: 6000, h: 1000 }), q), false, 'panorámica extrema');
   assert.strictEqual(usable(ov('Teapot', { w: undefined, h: undefined }), q), true, 'tamaño desconocido');
+  assert.strictEqual(usable(ov('Planes at the airport'), words('airport')), true, '«planes» no es un plano');
+  assert.strictEqual(usable(ov('Coat of arms of Spain'), words('coat of arms')), true, 'excepción con palabras vacías');
+  assert.strictEqual(usable(un('u1', { title: 'a painting on a wall' }), words('wall')), true, 'a Unsplash no se le aplican las palabras vetadas');
+  assert.strictEqual(usable(un('u2', { w: 300, h: 200 }), words('wall')), false, 'pero sí el tamaño mínimo');
 });
 
 test('rankPhotos: Unsplash primero y de las fuentes abiertas solo lo que nombra el tema', () => {
@@ -78,4 +84,8 @@ test('choosePhoto: elige entre las mejores que aún no se han visto', () => {
     assert.ok(ranked.slice(0, 8).includes(f), 'si ya se vieron todas, repite entre las 8 primeras');
   }
   assert.strictEqual(choosePhoto([], []), undefined);
+  for (let i = 0; i < 30; i++) {
+    assert.strictEqual(choosePhoto([{ id: 'a' }, { id: 'b' }], ['a', 'b'], 'a').id, 'b', '«Otra foto» no repite la que está en pantalla');
+  }
+  assert.strictEqual(choosePhoto([{ id: 'a' }], ['a'], 'a').id, 'a', 'salvo que sea la única');
 });

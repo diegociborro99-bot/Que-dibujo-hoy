@@ -295,6 +295,7 @@ const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
 const $=id=>document.getElementById(id);
 const pick=a=>a[Math.floor(Math.random()*a.length)];
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const safeUrl=u=>/^https?:\/\//i.test(u||'')?u:'#';
 const pinUrl=(en,m)=>'https://www.pinterest.es/search/pins/?q='+encodeURIComponent(en+' '+(MED[m]||MED.lapiz).pin);
 let req=0;
 
@@ -374,21 +375,23 @@ function goTo(i){
 // Elegir la foto de referencia. Funciones puras: se prueban en server/public.test.js.
 const STOP=new Set(['a','an','the','of','on','in','at','by','for','from','with','and','to']);
 const ALT={leaf:'leaves',person:'people',man:'men',woman:'women',shelf:'shelves',knife:'knives',child:'children'};
-const BAD=['map','diagram','chart','plan','logo','icon','poster','flyer','screenshot','document','manuscript','page','scan','scanned','stamp','coin','coat of arms','emblem','drawing','sketch','painting','illustration','cartoon','clipart','vector','engraving','lithograph','etching','woodcut','postcard','text','newspaper','magazine','advertisement','label'];
+const BAD=['map','diagram','chart','floor plan','logo','icon','poster','flyer','screenshot','document','manuscript','page','scan','scanned','stamp','coin','coat of arms','emblem','drawing','sketch','painting','illustration','cartoon','clipart','vector','engraving','lithograph','etching','woodcut','postcard','newspaper','magazine','advertisement'];
 const MIN_SIDE=500,MAX_RATIO=2.6,TOP=8;
-const norm=s=>String(s??'').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+const norm=s=>String(s??'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
 const words=q=>norm(q).split(/[^a-z0-9]+/).filter(w=>w.length>1&&!STOP.has(w));
-const wordRe=w=>new RegExp('\\b'+(w.length>3&&w.endsWith('s')?w.slice(0,-1):w)+'(s|es)?\\b');
+// Admite el plural regular: «cups» vale para «cup»; «glass» y «cactus» no pierden su «s».
+const wordRe=w=>new RegExp('\\b'+(w.length>3&&/[^su]s$/.test(w)?w.slice(0,-1):w)+'(s|es)?\\b');
 const hasWord=(t,w)=>wordRe(w).test(t)||(ALT[w]&&wordRe(ALT[w]).test(t));
 // Fracción de palabras de la búsqueda que aparecen en el texto (0–1).
 function relevance(text,qw){const t=norm(text);return qw.length?qw.filter(w=>hasWord(t,w)).length/qw.length:0}
-// Descarta lo que no sirve como referencia: muy pequeña, panorámica extrema, mapas, escaneos, cuadros…
-// salvo que el propio tema lo pida.
+// Descarta lo que no sirve como referencia: muy pequeña o panorámica extrema y, en Openverse/Wikimedia,
+// mapas, escaneos, cuadros… salvo que el propio tema lo pida.
 function usable(f,qw){
   const w=+f.w,h=+f.h;
   if(w&&h&&(Math.min(w,h)<MIN_SIDE||Math.max(w,h)/Math.min(w,h)>MAX_RATIO))return false;
+  if(f.from==='Unsplash')return true;
   const t=norm(f.title+' '+(f.text||''));
-  return !BAD.some(b=>!b.split(' ').every(x=>qw.includes(x))&&wordRe(b).test(t));
+  return !BAD.some(b=>!words(b).every(x=>qw.includes(x))&&wordRe(b).test(t));
 }
 // Unsplash primero (su buscador ya es fiable); de Openverse/Wikimedia solo lo que nombra el tema.
 // Las coincidencias parciales solo entran si hay menos de 3 completas.
@@ -398,10 +401,11 @@ function rankPhotos(list,q){
   const out=[...ok.filter(f=>f.from==='Unsplash'),...scored.filter(([,s])=>s===1).map(([f])=>f)];
   return out.length>=3?out:out.concat(scored.filter(([,s])=>s>=.5&&s<1).sort((a,b)=>b[1]-a[1]).map(([f])=>f));
 }
-// Elige al azar entre las mejores que aún no se han visto.
-function choosePhoto(ranked,seen){
-  const fresh=ranked.filter(f=>!seen.includes(f.id)).slice(0,TOP);
-  const top=fresh.length?fresh:ranked.slice(0,TOP);
+// Elige al azar entre las mejores que aún no se han visto, sin repetir la que está en pantalla.
+function choosePhoto(ranked,seen,current){
+  const others=ranked.filter(f=>f.id!==current),list=others.length?others:ranked;
+  const fresh=list.filter(f=>!seen.includes(f.id)).slice(0,TOP);
+  const top=fresh.length?fresh:list.slice(0,TOP);
   return top[Math.floor(Math.random()*top.length)];
 }
 /* fotos:fin */
@@ -410,8 +414,9 @@ function choosePhoto(ranked,seen){
 // Unsplash pasa por nuestro servidor, que guarda la clave en la cuenta del usuario.
 async function unsplash(q){
   if(!auth?.unsplash)return [];
-  const j=await call('/photos?q='+encodeURIComponent(q));
-  if(!j.unsplash&&auth)setAuth({...auth,unsplash:false}); // la quitaron desde otro dispositivo
+  const j=await call('/photos?q='+encodeURIComponent(q),null,5000);
+  if(j.revoked)unMsg('Unsplash ya no acepta tu clave y se ha quitado de tu cuenta. Pega una nueva.',true);
+  if(!j.unsplash&&auth)setAuth({...auth,unsplash:false}); // revocada, o la quitaron desde otro dispositivo
   return j.photos||[];
 }
 async function openverse(q){
@@ -429,20 +434,28 @@ async function commons(q){
     return {id:'wm'+p.pageid,src:i.thumburl||i.url,thumb:i.thumburl,title:p.title.replace(/^File:|\.\w+$/g,''),text:strip(m.ImageDescription?.value)+' '+String(m.Categories?.value||'').replace(/\|/g,' '),w:i.width,h:i.height,by:(m.Artist?.value||'').replace(/<[^>]+>/g,''),lic:m.LicenseShortName?.value||'',link:i.descriptionurl,from:'Wikimedia Commons'}});
 }
 
-// Resultados ordenados por tema (los reutiliza «Otra foto») y fotos que no cargan.
-let refs={},shown=null;
-const broken=new Set();
-async function searchRefs(q){
-  if(refs[q])return refs[q];
-  let list=[];
-  try{list=await unsplash(q)}catch(e){}
-  if(list.length<6){
-    const more=await Promise.allSettled([openverse(q),commons(q)]);
-    more.forEach(r=>{if(r.status==='fulfilled')list=list.concat(r.value)});
-  }
-  const ranked=rankPhotos(list,q);
-  if(ranked.length)refs[q]=ranked;
-  return ranked;
+// Búsquedas por tema, que reutiliza «Otra foto». Se guarda la promesa para no repetir búsquedas en paralelo;
+// si alguna fuente falló no se guarda, para reintentar. Al cambiar la sesión o la clave se empieza un mapa
+// nuevo (resetRefs) y las búsquedas en curso ya no escriben en él.
+let refs=new Map(),shown=null;
+const resetRefs=()=>{refs=new Map()};
+const broken=new Set(); // fotos que no han cargado; «Otra foto» les da otra oportunidad
+function searchRefs(q){
+  if(refs.has(q))return refs.get(q);
+  const cache=refs;
+  const p=(async()=>{
+    let list=[],failed=false;
+    try{list=await unsplash(q)}catch(e){failed=true}
+    if(list.length<6){
+      const more=await Promise.allSettled([openverse(q),commons(q)]);
+      more.forEach(r=>{if(r.status==='fulfilled')list=list.concat(r.value);else failed=true});
+    }
+    const ranked=rankPhotos(list,q);
+    if(failed||!ranked.length)cache.delete(q);
+    return ranked;
+  })();
+  cache.set(q,p);
+  return p;
 }
 async function findPhoto(){
   const my=++req,cur=st.cur;
@@ -451,7 +464,7 @@ async function findPhoto(){
   showState('<div class="brush"></div>Buscando una referencia…',!img);
   const ranked=(await searchRefs(cur.en)).filter(f=>!broken.has(f.id));
   if(my!==req)return;
-  const f=choosePhoto(ranked,st.seen);
+  const f=choosePhoto(ranked,st.seen,shown?.id);
   if(!f){showFail(cur);return}
   st.seen=[...st.seen.slice(-200),f.id];
   showPhoto(f,my);
@@ -472,7 +485,7 @@ function showPhoto(f,my){
   img.onerror=()=>{if(!triedThumb&&f.thumb&&f.thumb!==f.src){triedThumb=true;img.src=f.thumb}else{broken.add(f.id);if(my===req)findPhoto()}};
   img.src=f.src;
   const by=f.by?esc(f.by.slice(0,40)):'';
-  $('credit').innerHTML=`<span>“${esc((f.title||'Sin título').slice(0,70))}”${by?' · '+(f.byLink?`<a href="${esc(f.byLink)}" target="_blank" rel="noopener">${by}</a>`:by):''} · ${esc(f.lic)}</span><a href="${esc(f.link)}" target="_blank" rel="noopener">Ver original en ${esc(f.from)}</a>`;
+  $('credit').innerHTML=`<span>“${esc((f.title||'Sin título').slice(0,70))}”${by?' · '+(f.byLink?`<a href="${esc(safeUrl(f.byLink))}" target="_blank" rel="noopener">${by}</a>`:by):''} · ${esc(f.lic)}</span><a href="${esc(safeUrl(f.link))}" target="_blank" rel="noopener">Ver original en ${esc(f.from)}</a>`;
 }
 function showFail(cur){
   const img=$('photo').querySelector('img');if(img)img.remove();
@@ -487,7 +500,7 @@ function openLb(i){
   $('lbTitle').textContent=x.es;
   $('lbMeta').textContent=`${c.es} · ${MED[x.m]?.es||''} · ${new Date(x.d).toLocaleDateString('es-ES',{day:'numeric',month:'long',year:'numeric'})}`;
   const im=$('lbImg');
-  if(x.img){im.hidden=false;im.src=x.img.src;im.onerror=()=>{if(x.img.thumb&&im.src!==x.img.thumb)im.src=x.img.thumb};im.alt=x.es;$('lbLink').hidden=!x.img.link;$('lbLink').href=x.img.link||'#';$('lbLink').textContent='Original en '+(x.img.from||'la web')}
+  if(x.img){im.hidden=false;im.src=x.img.src;im.onerror=()=>{if(x.img.thumb&&im.src!==x.img.thumb)im.src=x.img.thumb};im.alt=x.es;$('lbLink').href=safeUrl(x.img.link);$('lbLink').hidden=$('lbLink').getAttribute('href')==='#';$('lbLink').textContent='Original en '+(x.img.from||'la web')}
   else{im.hidden=true;$('lbLink').hidden=true}
   $('lbPin').hidden=x.cat==='absurdo';
   $('lbPin').href=pinUrl(x.en||x.es,x.m);
@@ -500,7 +513,7 @@ $('back').addEventListener('click',()=>goTo(st.idx));
 $('medium').addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.dataset.m===st.medium)return;st.medium=b.dataset.m;save();renderControls();renderTopic()});
 $('level').addEventListener('change',e=>{st.level=+e.target.value;save();renderControls();newTopic()});
 $('level').addEventListener('input',e=>{[...$('ticks').children].forEach((s,i)=>s.classList.toggle('on',i+1===+e.target.value))});
-$('otherPhoto').addEventListener('click',findPhoto);
+$('otherPhoto').addEventListener('click',()=>{broken.clear();findPhoto()});
 $('otherTopic').addEventListener('click',newTopic);
 $('done').addEventListener('click',()=>{
   if(!st.cur)return;
@@ -522,7 +535,7 @@ $('clear').addEventListener('click',()=>{st.hist=[];st.clearedAt=Date.now();save
 // ---- Sincronización ----
 const api=()=>{let u='';try{u=localStorage.getItem('quedibujo.api')||''}catch(e){}return (u||API_URL).replace(/\/+$/,'')};
 let auth=null;try{auth=JSON.parse(localStorage.getItem('quedibujo.auth')||'null')}catch(e){}
-const setAuth=a=>{if(!!a?.unsplash!==!!auth?.unsplash)refs={};auth=a;try{a?localStorage.setItem('quedibujo.auth',JSON.stringify(a)):localStorage.removeItem('quedibujo.auth')}catch(e){}renderSync()};
+const setAuth=a=>{if(!!a?.unsplash!==!!auth?.unsplash)resetRefs();auth=a;try{a?localStorage.setItem('quedibujo.auth',JSON.stringify(a)):localStorage.removeItem('quedibujo.auth')}catch(e){}renderSync()};
 const syMsg=(t,err)=>{$('syMsg').textContent=t||'';$('syMsg').classList.toggle('err',!!err)};
 function renderSync(){
   $('syncBox').hidden=!api();
@@ -530,8 +543,8 @@ function renderSync(){
   $('accOut').hidden=!!auth;$('accIn').hidden=!auth;
   renderUn();
 }
-async function call(path,body){
-  const r=await fetch(api()+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+auth.token}:{})},body:body?JSON.stringify(body):undefined});
+async function call(path,body,ms){
+  const r=await fetch(api()+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(auth?{Authorization:'Bearer '+auth.token}:{})},body:body?JSON.stringify(body):undefined,signal:ms&&AbortSignal.timeout?AbortSignal.timeout(ms):undefined});
   const j=await r.json().catch(()=>({}));
   if(!r.ok){const e=new Error(j.error||'Error '+r.status);e.status=r.status;throw e}
   return j;
@@ -559,29 +572,41 @@ function sync(){
 }
 // ---- Unsplash (la clave se guarda en la cuenta) ----
 const unMsg=(t,err)=>{$('unMsg').textContent=t||'';$('unMsg').classList.toggle('err',!!err)};
+let savingKey=false;
 function renderUn(){
   const on=!!auth,has=!!auth?.unsplash;
   $('unBox').hidden=!api();
   $('unSum').textContent=has?'Fotos de Unsplash: activadas':'Fotos de más calidad con Unsplash (opcional)';
   $('unHint').hidden=on;
-  $('unKey').disabled=$('unSave').disabled=!on;
+  $('unKey').disabled=$('unSave').disabled=!on||savingKey;
+  $('unDel').disabled=savingKey;
   $('unKey').placeholder=has?'Clave guardada · pega otra para cambiarla':'Access Key de Unsplash';
   $('unDel').hidden=!has;
 }
 // Pregunta al servidor si la cuenta tiene clave (pudo cambiar en otro dispositivo).
 async function refreshMe(){
   if(!auth||!api())return;
-  try{const j=await call('/me');if(auth&&j.unsplash!==!!auth.unsplash)setAuth({...auth,unsplash:j.unsplash})}
+  try{
+    const j=await call('/me');
+    if(auth&&j.unsplash!==!!auth.unsplash){
+      setAuth({...auth,unsplash:j.unsplash});
+      if(j.unsplash&&st.cur&&!isAbs())findPhoto(); // se activó en otro dispositivo: usarla ya
+    }
+  }
   catch(e){if(e.status===401){setAuth(null);syMsg('La sesión ha caducado. Vuelve a entrar.',true)}}
 }
 async function saveKey(key){
+  if(savingKey)return;
+  savingKey=true;renderUn();
   unMsg(key?'Comprobando la clave con Unsplash…':'Quitando la clave…');
   try{
     const j=await call('/me/unsplash',{key});
-    $('unKey').value='';setAuth({...auth,unsplash:j.unsplash});
+    $('unKey').value='';
+    if(auth)setAuth({...auth,unsplash:j.unsplash});
     unMsg(j.unsplash?'Guardada. Las fotos se buscarán primero en Unsplash, en todos tus dispositivos.':'Clave quitada. Se usan Openverse y Wikimedia.');
     if(!isAbs())findPhoto();
   }catch(e){unMsg(e.message,true)}
+  finally{savingKey=false;renderUn()}
 }
 $('unSave').addEventListener('click',()=>{const v=$('unKey').value.trim();if(v)saveKey(v);else unMsg('Pega primero la Access Key.',true)});
 $('unDel').addEventListener('click',()=>saveKey(''));
