@@ -35,7 +35,9 @@ La carpeta `server/` es una API pequeña (Node + Express + Postgres) con usuario
 4. *Settings → Networking → Generate Domain* y copia la URL pública.
 5. En `server/public/index.html`, pon esa URL en `const API_URL='...'`. Aparecerá el bloque «Sincronizar entre dispositivos» al final de la página.
 
-Las tablas se crean solas al arrancar. Para probar en local: `cd server && npm i && TEST_DATABASE_URL=postgres://… npm test` (sin `TEST_DATABASE_URL` se ejecutan solo las pruebas que no necesitan base de datos, incluidas las de cómo se elige la foto).
+Las tablas se crean solas al arrancar. Para probar en local: `cd server && npm i && TEST_DATABASE_URL=postgres://… npm test` (sin `TEST_DATABASE_URL` se ejecutan solo las pruebas que no necesitan base de datos, incluidas las de cómo se elige la foto). La prueba de navegador (`server/browser.test.js`) abre la web en Chromium con Unsplash, Openverse y Wikimedia simulados; necesita además Playwright: `npm install --no-save playwright && npx playwright install chromium`. Sin él, se salta.
+
+GitHub ejecuta todas las pruebas, la de navegador incluida, en cada cambio a `main` y en cada pull request (`.github/workflows/tests.yml`).
 
 **Fotos de Unsplash (opcional):** con tu usuario iniciado, abre «Fotos de más calidad con Unsplash» al final de la página y pega la *Access Key* de una app tuya de Unsplash (en [unsplash.com/developers](https://unsplash.com/developers): crea una cuenta, *New Application*, acepta las condiciones y copia la *Access Key*). El servidor la comprueba, la guarda en tu cuenta y hace las búsquedas por ti, así que vale en todos tus dispositivos y nunca vuelve al navegador. El modo demo de Unsplash permite unas 50 búsquedas por hora; el servidor guarda los resultados unas horas para no gastarlas. Si Unsplash deja de aceptar la clave, se quita de la cuenta y la web lo avisa; si tarda o falla un momento, se usan Openverse y Wikimedia y se vuelve a intentar en la siguiente foto. Al marcar como dibujada una foto de Unsplash se le avisa del uso, como piden sus normas.
 
