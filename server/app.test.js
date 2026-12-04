@@ -25,11 +25,14 @@ test('cleanPayload: descarta dibujos inválidos y urls no http', () => {
 });
 
 const url = process.env.TEST_DATABASE_URL;
-test('API de extremo a extremo', { skip: !url && 'sin TEST_DATABASE_URL' }, async (t) => {
+const skip = !url && 'sin TEST_DATABASE_URL';
+
+// Base de datos limpia + servidor en un puerto libre. Devuelve un cliente HTTP sencillo.
+async function startApp(t, opts = {}) {
   const pool = new Pool({ connectionString: url });
   await pool.query('DROP TABLE IF EXISTS drawings, sync_state, users CASCADE');
   await pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'));
-  const app = createApp({ pool, secret: 'x'.repeat(32), allowedOrigin: 'https://ok.example' });
+  const app = createApp({ pool, secret: 'x'.repeat(32), allowedOrigin: 'https://ok.example', ...opts });
   const srv = app.listen(0);
   const base = 'http://127.0.0.1:' + srv.address().port;
   t.after(async () => { srv.close(); await pool.end(); });
@@ -39,8 +42,16 @@ test('API de extremo a extremo', { skip: !url && 'sin TEST_DATABASE_URL' }, asyn
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
-    return { status: r.status, body: await r.json().catch(() => ({})), headers: r.headers };
+    const text = await r.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch { /* respuesta vacía o no JSON */ }
+    return { status: r.status, body: json, text, headers: r.headers };
   };
+  return { call, base, pool };
+}
+
+test('API de extremo a extremo', { skip }, async (t) => {
+  const { call, base } = await startApp(t);
 
   assert.strictEqual((await call('/auth/register', { username: 'a', password: '12345678' })).status, 400);
   assert.strictEqual((await call('/auth/register', { username: 'diego', password: 'corta' })).status, 400);
@@ -86,4 +97,128 @@ test('API de extremo a extremo', { skip: !url && 'sin TEST_DATABASE_URL' }, asyn
   assert.strictEqual(pre.headers.get('access-control-allow-origin'), 'https://ok.example');
   const bad = await fetch(base + '/health', { headers: { Origin: 'https://evil.example' } });
   assert.strictEqual(bad.headers.get('access-control-allow-origin'), null);
+});
+
+// Unsplash simulado: 'Client-ID buena' funciona, 'Client-ID limite' da 403 por límite, el resto 401.
+function fakeUnsplash() {
+  const calls = [];
+  const photo = (n) => ({
+    id: 'ph' + n + 'abcdef', width: 4000, height: 3000, alt_description: 'white ceramic cup', description: null,
+    urls: {
+      raw: 'https://images.unsplash.com/photo-' + n + '?ixid=abc',
+      regular: 'https://images.unsplash.com/photo-' + n + '?w=1080',
+      small: 'https://images.unsplash.com/photo-' + n + '?w=400',
+    },
+    links: { html: 'https://unsplash.com/photos/ph' + n, download_location: 'https://api.unsplash.com/photos/ph' + n + '/download' },
+    user: { name: 'Ana Pérez', links: { html: 'https://unsplash.com/@ana' } },
+  });
+  const fetchFn = async (u, opts = {}) => {
+    const auth = (opts.headers || {}).Authorization || '';
+    calls.push({ url: String(u), auth });
+    const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+    if (auth === 'Client-ID limite-de-unsplash') return res(403, 'Rate Limit Exceeded');
+    if (auth !== 'Client-ID buena-clave-unsplash') return res(401, { errors: ['OAuth error: The access token is invalid'] });
+    if (String(u).includes('/download')) return res(200, { url: 'https://images.unsplash.com/x' });
+    return res(200, { total: 2, results: [photo(1), photo(2)] });
+  };
+  return { calls, fetchFn };
+}
+
+test('schema.sql añade la columna de Unsplash a una base ya existente', { skip }, async () => {
+  const pool = new Pool({ connectionString: url });
+  try {
+    await pool.query('DROP TABLE IF EXISTS drawings, sync_state, users CASCADE');
+    await pool.query(`CREATE TABLE users (id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+      pass_hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'));
+    const r = await pool.query(`SELECT 1 FROM information_schema.columns WHERE table_name='users' AND column_name='unsplash_key'`);
+    assert.strictEqual(r.rows.length, 1);
+  } finally { await pool.end(); }
+});
+
+test('Unsplash: clave guardada en la cuenta y búsqueda a través del servidor', { skip }, async (t) => {
+  const un = fakeUnsplash();
+  const { call } = await startApp(t, { fetchFn: un.fetchFn });
+  const creds = { username: 'diego', password: 'contraseña-larga' };
+  const A = (await call('/auth/register', creds)).body.token;
+  const B = (await call('/auth/login', creds)).body.token;
+
+  // /me
+  assert.strictEqual((await call('/me')).status, 401);
+  let r = await call('/me', null, A);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.body, { username: 'diego', unsplash: false });
+
+  // Sin clave: /photos responde vacío sin llamar a Unsplash; sin sesión, 401
+  assert.strictEqual((await call('/photos?q=cup')).status, 401);
+  r = await call('/photos?q=cup', null, A);
+  assert.deepStrictEqual(r.body, { unsplash: false, photos: [] });
+  assert.strictEqual(un.calls.length, 0);
+
+  // Claves que no valen
+  r = await call('/me/unsplash', { key: 'mala' }, A);
+  assert.strictEqual(r.status, 400, 'formato imposible: ni se pregunta a Unsplash');
+  assert.strictEqual(un.calls.length, 0);
+  r = await call('/me/unsplash', { key: 'otra-clave-que-no-es' }, A);
+  assert.strictEqual(r.status, 400);
+  assert.match(r.body.error, /Access Key/);
+  r = await call('/me/unsplash', { key: 'limite-de-unsplash' }, A);
+  assert.strictEqual(r.status, 503);
+  assert.match(r.body.error, /límite/);
+  assert.strictEqual((await call('/me', null, A)).body.unsplash, false);
+
+  // Clave buena, pegada con espacios y con el prefijo «Client-ID»
+  r = await call('/me/unsplash', { key: '  Client-ID buena-clave-unsplash ' }, A);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.body, { unsplash: true });
+
+  // El otro dispositivo del mismo usuario ya la tiene, y la clave nunca se devuelve
+  r = await call('/me', null, B);
+  assert.strictEqual(r.body.unsplash, true);
+  assert.doesNotMatch(r.text, /buena-clave/);
+
+  // Búsqueda
+  const before = un.calls.length;
+  r = await call('/photos?q=' + encodeURIComponent('coffee cup'), null, B);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(r.body.unsplash, true);
+  assert.strictEqual(r.body.photos.length, 2);
+  const last = un.calls[un.calls.length - 1];
+  assert.strictEqual(un.calls.length, before + 1);
+  assert.strictEqual(last.auth, 'Client-ID buena-clave-unsplash');
+  assert.match(last.url, /^https:\/\/api\.unsplash\.com\/search\/photos\?/);
+  assert.match(last.url, /query=coffee%20cup/);
+  assert.match(last.url, /content_filter=high/);
+  const p = r.body.photos[0];
+  assert.strictEqual(p.id, 'unph1abcdef');
+  assert.strictEqual(p.from, 'Unsplash');
+  assert.strictEqual(p.by, 'Ana Pérez');
+  assert.strictEqual(p.title, 'white ceramic cup');
+  assert.strictEqual(p.lic, 'Licencia Unsplash');
+  assert.strictEqual(p.w, 4000);
+  assert.strictEqual(p.h, 3000);
+  assert.match(p.src, /^https:\/\/images\.unsplash\.com\/photo-1\?ixid=abc&.*w=1600/);
+  assert.strictEqual(p.thumb, 'https://images.unsplash.com/photo-1?w=400');
+  assert.strictEqual(p.link, 'https://unsplash.com/photos/ph1?utm_source=que_dibujo_hoy&utm_medium=referral');
+  assert.strictEqual(p.byLink, 'https://unsplash.com/@ana?utm_source=que_dibujo_hoy&utm_medium=referral');
+
+  // Caché: la misma consulta (aunque cambien mayúsculas) no vuelve a gastar cupo
+  await call('/photos?q=' + encodeURIComponent('Coffee  Cup'), null, A);
+  assert.strictEqual(un.calls.length, before + 1);
+  assert.strictEqual((await call('/photos?q=', null, A)).status, 400);
+
+  // Aviso de uso a Unsplash cuando se dibuja una de sus fotos
+  r = await call('/photos/used', { id: 'unph1abcdef' }, A);
+  assert.strictEqual(r.status, 204);
+  assert.strictEqual(un.calls[un.calls.length - 1].url, 'https://api.unsplash.com/photos/ph1abcdef/download');
+  assert.strictEqual((await call('/photos/used', { id: 'https://evil.example/x' }, A)).status, 400);
+
+  // Otro usuario no usa la clave de diego
+  const o = (await call('/auth/register', { username: 'otra', password: 'otra-contraseña' })).body.token;
+  assert.deepStrictEqual((await call('/photos?q=tea', null, o)).body, { unsplash: false, photos: [] });
+
+  // Quitar la clave
+  r = await call('/me/unsplash', { key: '' }, A);
+  assert.deepStrictEqual(r.body, { unsplash: false });
+  assert.strictEqual((await call('/me', null, B)).body.unsplash, false);
 });

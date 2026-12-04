@@ -7,9 +7,9 @@ Una página sencilla para los días en que no sabes qué dibujar. Te propone un 
 ## Qué hace
 
 - **Rotación:** siempre marca la categoría que «toca». Si un día prefieres otra, la eliges arriba; la rotación no se mueve hasta que dibujes la que toca.
-- **Técnica:** lápiz, lápices de colores o acuarela. Cada una ajusta la búsqueda de fotos (blanco y negro y luz marcada, colores vivos, luz suave) y trae un consejo.
+- **Técnica:** lápiz, lápices de colores o acuarela. Cada una trae un consejo y ajusta la búsqueda en Pinterest. Las fotos se buscan solo por el tema, para que coincidan con lo que toca dibujar.
 - **Complejidad:** sencillo, medio o detallado, con temas distintos para cada nivel.
-- **Fotos de referencia** desde API abiertas: [Openverse](https://openverse.org) y [Wikimedia Commons](https://commons.wikimedia.org), sin clave. Opcionalmente, con una clave gratuita de [Pexels](https://www.pexels.com/api/) busca primero allí.
+- **Fotos de referencia** desde API abiertas, sin clave: [Openverse](https://openverse.org) y [Wikimedia Commons](https://commons.wikimedia.org). Solo se usan las que nombran el tema en su título, etiquetas o categorías, y se descartan mapas, escaneos, cuadros, dibujos, logos y fotos muy pequeñas o panorámicas. Opcionalmente, con una clave gratuita de [Unsplash](https://unsplash.com/developers) se busca primero allí (ver más abajo).
 - **Ver valores:** muestra la foto en escala de grises para estudiar luces y sombras.
 - **Ideas absurdas:** fuera de la rotación, sin foto («un plátano en patines», «una taza con bigote»…).
 - **Sincronización opcional** entre dispositivos con un usuario y contraseña (ver más abajo).
@@ -35,7 +35,9 @@ La carpeta `server/` es una API pequeña (Node + Express + Postgres) con usuario
 4. *Settings → Networking → Generate Domain* y copia la URL pública.
 5. En `server/public/index.html`, pon esa URL en `const API_URL='...'`. Aparecerá el bloque «Sincronizar entre dispositivos» al final de la página.
 
-Las tablas se crean solas al arrancar. Para probar en local: `cd server && npm i && TEST_DATABASE_URL=postgres://… npm test`.
+Las tablas se crean solas al arrancar. Para probar en local: `cd server && npm i && TEST_DATABASE_URL=postgres://… npm test` (sin `TEST_DATABASE_URL` se ejecutan solo las pruebas que no necesitan base de datos, incluidas las de cómo se elige la foto).
+
+**Fotos de Unsplash (opcional):** con tu usuario iniciado, abre «Fotos de más calidad con Unsplash» al final de la página y pega la *Access Key* de una app tuya de Unsplash (en [unsplash.com/developers](https://unsplash.com/developers): crea una cuenta, *New Application*, acepta las condiciones y copia la *Access Key*). El servidor la comprueba, la guarda en tu cuenta y hace las búsquedas por ti, así que vale en todos tus dispositivos y nunca vuelve al navegador. El modo demo de Unsplash permite unas 50 búsquedas por hora; el servidor guarda los resultados unas horas para no gastarlas. Al marcar como dibujada una foto de Unsplash se le avisa del uso, como piden sus normas.
 
 **Cómo se fusiona:** los dibujos se unen por identificador, así que no se pierde ninguno entre dispositivos. «Borrar historial» deja una marca de fecha para que otro dispositivo no lo recupere. La categoría que toca gana por el cambio más reciente.
 
